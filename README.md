@@ -55,7 +55,8 @@ Mera Sentinel is a non-custodial AI treasury risk engine and institutional decis
 Mera Sentinel/
 ├── engine/                 # Python FastAPI + web3.py + Pydantic risk engine (:8000)
 │   ├── app/
-│   │   ├── main.py         # REST endpoints (/api/health, /api/analyze-treasury) & CORS
+│   │   ├── main.py         # REST endpoints (/api/health, /api/analyze-treasury, /api/execute-policy)
+│   │   ├── relayer.py      # EIP-712 verification & dual-mode Base Sepolia gasless relayer (v1.1)
 │   │   ├── telemetry.py    # Base Sepolia RPC reader, EIP-7702 parser & resilient fallback
 │   │   └── risk_engine.py  # Treasury risk model, FinBERT/bilingual NLP & EIP-712 builder
 │   ├── .env.example        # Base Sepolia RPC & Stage 7 contract configuration
@@ -129,3 +130,8 @@ Evaluates on-chain merchant telemetry and optional macro-economic news headline.
 - `riskScore`: Normalized `0–100` composite treasury risk score
 - `rationale`: Human-readable quantitative explanation of liquidity, credit, and macro factors
 - `eip712TypedData`: Complete `eth_signTypedData_v4` payload (`TreasuryPolicyUpdate`) bound to `chainId: 84532` and the merchant's verifying address
+
+### `POST /api/execute-policy` *(v1.1 Gasless Relayer)*
+Verifies the merchant's cryptographic EIP-712 signature (`encode_typed_data` + `Account.recover_message`), enforces deadline and replay-safe `policyNonce` checks (`HTTP 400` on invalid/expired signature, `HTTP 409` on stale nonce), and executes the OpEx cap update via dual relayer mode:
+- **`onchain_live`**: Broadcasts `setOpexCap(uint256)` on Base Sepolia (`84532`) when `RELAYER_PRIVATE_KEY` is configured and the merchant EOA is EIP-7702 delegated.
+- **`relayer_simulated`**: Persists verified `currentOpexCapIDR` and `policyNonce + 1` state transitions with deterministic keccak256 transaction receipts when running without a funded relayer key.

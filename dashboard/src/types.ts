@@ -119,6 +119,18 @@ export interface PolicySignatureReceipt {
   signedAt: string;
 }
 
+export type ExecutionMode = 'onchain_live' | 'relayer_simulated';
+
+export interface ExecutePolicyResponse {
+  status: 'executed';
+  executionMode: ExecutionMode;
+  txHash: string;
+  explorerUrl: string;
+  gasSponsored: boolean;
+  appliedOpexCapIDR: number;
+  nextNonce: number;
+}
+
 export interface Eip1193Provider {
   request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
   isMetaMask?: boolean;

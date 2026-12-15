@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import time
 from typing import Any, Literal, Optional
 
 from dotenv import load_dotenv
@@ -157,6 +158,64 @@ class MerchantTelemetry(BaseModel):
     rpcNote: Optional[str] = None
 
 
+class AppliedPolicyOverride(BaseModel):
+    currentOpexCapIDR: int
+    policyNonce: int
+    lastTxHash: Optional[str] = None
+    updatedAt: float
+
+
+# In-memory ledger for gasless relayer policy updates (verified EIP-712 settlements)
+_APPLIED_POLICY_STATE: dict[str, AppliedPolicyOverride] = {}
+
+
+def get_applied_policy_override(merchant_address: str) -> Optional[AppliedPolicyOverride]:
+    """Retrieve the latest relayer-applied OpEx cap and nonce for a merchant, if any."""
+    checksum = normalize_merchant_address(merchant_address)
+    return _APPLIED_POLICY_STATE.get(checksum.lower())
+
+
+def record_applied_policy_state(
+    merchant_address: str,
+    new_opex_cap_idr: int,
+    next_nonce: int,
+    tx_hash: Optional[str] = None,
+) -> AppliedPolicyOverride:
+    """Persist verified EIP-712 policy update so subsequent telemetry queries reflect new cap & nonce."""
+    checksum = normalize_merchant_address(merchant_address)
+    override = AppliedPolicyOverride(
+        currentOpexCapIDR=int(new_opex_cap_idr),
+        policyNonce=int(next_nonce),
+        lastTxHash=tx_hash,
+        updatedAt=time.time(),
+    )
+    _APPLIED_POLICY_STATE[checksum.lower()] = override
+    return override
+
+
+def reset_applied_policy_state(merchant_address: Optional[str] = None) -> None:
+    """Clear stored policy state (all merchants or a single merchant) for clean testing."""
+    if merchant_address is None:
+        _APPLIED_POLICY_STATE.clear()
+        return
+    checksum = normalize_merchant_address(merchant_address)
+    _APPLIED_POLICY_STATE.pop(checksum.lower(), None)
+
+
+def _apply_override_to_vaults(address: str, vaults: VaultMetrics) -> VaultMetrics:
+    override = _APPLIED_POLICY_STATE.get(address.lower())
+    if override is None:
+        return vaults
+    if vaults.policyNonce > override.policyNonce:
+        return vaults
+    return vaults.model_copy(
+        update={
+            "currentOpexCapIDR": override.currentOpexCapIDR,
+            "policyNonce": override.policyNonce,
+        }
+    )
+
+
 def get_chain_config() -> ChainConfig:
     """Read Base Sepolia configuration from environment variables."""
     return ChainConfig(
@@ -254,6 +313,7 @@ def _build_realistic_baseline(address: str, config: ChainConfig) -> tuple[VaultM
 def _build_mock_telemetry(address: str, config: ChainConfig, reason: str) -> MerchantTelemetry:
     """Return realistic UMKM telemetry when Base Sepolia RPC times out or is unreachable."""
     vaults, credit = _build_realistic_baseline(address, config)
+    vaults = _apply_override_to_vaults(address, vaults)
     total_idr = vaults.opexBalanceIDR + vaults.sIdrxBalanceIDR + vaults.taxEscrowBalanceIDR
     usdc_equiv = round(total_idr / USD_TO_IDR_RATE, 2)
 
@@ -432,6 +492,8 @@ def fetch_merchant_telemetry(
         else:
             used_estimates = True
             credit = baseline_credit
+
+        vaults = _apply_override_to_vaults(checksum_merchant, vaults)
 
         return MerchantTelemetry(
             merchantAddress=checksum_merchant,

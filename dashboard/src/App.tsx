@@ -20,6 +20,7 @@ import {
   Minus,
   RefreshCw,
   Scale,
+  Send,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -27,6 +28,7 @@ import {
   TrendingDown,
   TrendingUp,
   Wallet,
+  Zap,
 } from 'lucide-react';
 import {
   hasInjectedWallet,
@@ -35,6 +37,7 @@ import {
 } from './signer';
 import type {
   AnalyzeTreasuryResponse,
+  ExecutePolicyResponse,
   HealthResponse,
   MacroStance,
   PolicyAction,
@@ -223,6 +226,12 @@ export default function App() {
   const [signError, setSignError] = useState<string | null>(null);
   const [copiedSig, setCopiedSig] = useState<boolean>(false);
 
+  // Gasless relayer broadcast & BaseScan settlement receipt state
+  const [isBroadcasting, setIsBroadcasting] = useState<boolean>(false);
+  const [executionReceipt, setExecutionReceipt] = useState<ExecutePolicyResponse | null>(null);
+  const [broadcastError, setBroadcastError] = useState<string | null>(null);
+  const [copiedTx, setCopiedTx] = useState<boolean>(false);
+
   const checkBackendHealth = useCallback(async () => {
     setHealthStatus('checking');
     const t0 = performance.now();
@@ -247,7 +256,7 @@ export default function App() {
   }, []);
 
   const runTreasuryAnalysis = useCallback(
-    async (targetAddress: string, headlineText: string) => {
+    async (targetAddress: string, headlineText: string, preserveSettlement = false) => {
       const trimmedAddress = targetAddress.trim();
       if (!trimmedAddress) {
         setAnalysisError('Merchant EOA address is required (0x...).');
@@ -258,6 +267,10 @@ export default function App() {
       setAnalysisError(null);
       setSignatureReceipt(null);
       setSignError(null);
+      if (!preserveSettlement) {
+        setExecutionReceipt(null);
+      }
+      setBroadcastError(null);
 
       try {
         const response = await fetch(`${API_BASE_URL}/api/analyze-treasury`, {
@@ -323,6 +336,8 @@ export default function App() {
     setIsSigning(true);
     setSignError(null);
     setCopiedSig(false);
+    setExecutionReceipt(null);
+    setBroadcastError(null);
 
     try {
       const receipt =
@@ -335,6 +350,59 @@ export default function App() {
       setSignError(msg);
     } finally {
       setIsSigning(false);
+    }
+  };
+
+  const handleBroadcastPolicy = async () => {
+    if (!analysis || !signatureReceipt) return;
+    setIsBroadcasting(true);
+    setBroadcastError(null);
+    setCopiedTx(false);
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/execute-policy`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          merchantAddress: analysis.merchantAddress,
+          signerAddress: signatureReceipt.signerAddress,
+          signature: signatureReceipt.signature,
+          eip712TypedData: analysis.eip712TypedData,
+        }),
+      });
+
+      if (!response.ok) {
+        let detail = `HTTP ${response.status}`;
+        try {
+          const errJson = (await response.json()) as { detail?: string };
+          if (errJson?.detail) detail = errJson.detail;
+        } catch {
+          // keep fallback status
+        }
+        throw new Error(detail);
+      }
+
+      const execResult = (await response.json()) as ExecutePolicyResponse;
+      setExecutionReceipt(execResult);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gasless relayer broadcast failed.';
+      setBroadcastError(msg);
+    } finally {
+      setIsBroadcasting(false);
+    }
+  };
+
+  const handleCopyTxHash = async () => {
+    if (!executionReceipt) return;
+    try {
+      await navigator.clipboard.writeText(executionReceipt.txHash);
+      setCopiedTx(true);
+      setTimeout(() => setCopiedTx(false), 2000);
+    } catch {
+      // clipboard unavailable
     }
   };
 
@@ -1187,6 +1255,166 @@ export default function App() {
                       <code className="block break-all font-mono text-[11px] leading-relaxed text-emerald-200 num-tabular">
                         {signatureReceipt.signature}
                       </code>
+                    </div>
+
+                    {/* Broadcast Gasless Tx CTA */}
+                    <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3 border-t border-emerald-500/20 pt-3.5">
+                      <div className="flex items-center gap-2 text-xs text-slate-300">
+                        <Zap className="h-3.5 w-3.5 text-amber-300" />
+                        <span>
+                          Ready for gas-sponsored EIP-7702 execution via FastAPI Relayer (
+                          <code className="text-emerald-200">0 ETH</code> merchant gas)
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={isBroadcasting || Boolean(executionReceipt)}
+                        onClick={() => void handleBroadcastPolicy()}
+                        className="inline-flex items-center gap-2 rounded border border-emerald-400/50 bg-emerald-500 px-4 py-2 text-xs font-semibold uppercase tracking-[0.07em] text-[#04120B] transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-55"
+                      >
+                        {isBroadcasting ? (
+                          <>
+                            <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                            <span>Broadcasting to Base Sepolia…</span>
+                          </>
+                        ) : executionReceipt ? (
+                          <>
+                            <Check className="h-3.5 w-3.5" />
+                            <span>Broadcasted to Relayer</span>
+                          </>
+                        ) : (
+                          <>
+                            <Send className="h-3.5 w-3.5" />
+                            <span>Broadcast Gasless Tx to Base Sepolia</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+
+                    {broadcastError && (
+                      <div className="mt-3 flex items-start gap-2 rounded border border-red-500/35 bg-red-500/10 p-3 text-xs text-red-200">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+                        <span>{broadcastError}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* On-Chain / Verified Relayer Settlement Receipt Card */}
+                {executionReceipt && (
+                  <div className="mt-4 rounded border border-blue-500/40 bg-[#0A121D] p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#182638] pb-3">
+                      <div className="flex items-center gap-2 text-blue-200">
+                        <ShieldCheck className="h-4 w-4 text-blue-400" />
+                        <span className="text-xs font-semibold uppercase tracking-[0.09em]">
+                          Base Sepolia Policy Settlement Receipt
+                        </span>
+                      </div>
+
+                      <span
+                        className={`rounded border px-2.5 py-0.5 font-mono text-[10px] font-semibold tracking-wider ${
+                          executionReceipt.executionMode === 'onchain_live'
+                            ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
+                            : 'border-blue-500/45 bg-blue-500/15 text-blue-200'
+                        }`}
+                      >
+                        {executionReceipt.executionMode === 'onchain_live'
+                          ? 'ON-CHAIN LIVE'
+                          : 'RELAYER VERIFIED'}
+                      </span>
+                    </div>
+
+                    <div className="mt-3 grid grid-cols-1 gap-2.5 font-mono text-xs sm:grid-cols-3 num-tabular">
+                      <div className="rounded border border-[#19283A] bg-[#070C14] px-3 py-2.5">
+                        <span className="block text-[10px] uppercase text-slate-500">
+                          Applied OpEx Cap
+                        </span>
+                        <span className="mt-0.5 block text-sm font-semibold text-white">
+                          {formatIDR(executionReceipt.appliedOpexCapIDR)}
+                        </span>
+                      </div>
+
+                      <div className="rounded border border-[#19283A] bg-[#070C14] px-3 py-2.5">
+                        <span className="block text-[10px] uppercase text-slate-500">
+                          Gas Sponsorship
+                        </span>
+                        <span className="mt-0.5 block text-xs font-semibold text-emerald-300">
+                          Gas Fee: 0 ETH (Sponsored by Relayer)
+                        </span>
+                      </div>
+
+                      <div className="rounded border border-[#19283A] bg-[#070C14] px-3 py-2.5">
+                        <span className="block text-[10px] uppercase text-slate-500">
+                          Next Nonce
+                        </span>
+                        <span className="mt-0.5 block text-sm font-semibold text-blue-300">
+                          #{executionReceipt.nextNonce}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="mt-2.5 rounded border border-[#19283A] bg-[#070C14] p-3">
+                      <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-mono text-[10px] uppercase text-slate-500">
+                          Transaction Hash (Base Sepolia 84532)
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyTxHash()}
+                            className="inline-flex items-center gap-1 rounded border border-[#22354C] bg-[#0D1826] px-2 py-0.5 font-mono text-[10px] text-blue-200 hover:border-blue-400/50"
+                          >
+                            {copiedTx ? (
+                              <>
+                                <Check className="h-3 w-3" />
+                                <span>Copied</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" />
+                                <span>Copy Tx</span>
+                              </>
+                            )}
+                          </button>
+
+                          <a
+                            href={executionReceipt.explorerUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 rounded border border-blue-500/40 bg-blue-500/15 px-2.5 py-0.5 font-mono text-[10px] font-medium text-blue-200 transition hover:bg-blue-500/25"
+                          >
+                            <span>View on BaseScan</span>
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        </div>
+                      </div>
+                      <code className="block break-all font-mono text-[11px] leading-relaxed text-blue-200 num-tabular">
+                        {executionReceipt.txHash}
+                      </code>
+                    </div>
+
+                    <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3">
+                      <a
+                        href={executionReceipt.explorerUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="font-mono text-[11px] text-blue-300 underline decoration-blue-500/40 underline-offset-2 hover:text-blue-200 break-all"
+                      >
+                        {executionReceipt.explorerUrl}
+                      </a>
+
+                      <button
+                        type="button"
+                        disabled={isAnalyzing}
+                        onClick={() =>
+                          void runTreasuryAnalysis(merchantAddress, macroHeadline, true)
+                        }
+                        className="inline-flex items-center gap-1.5 rounded border border-[#273B54] bg-[#101C2B] px-3 py-1.5 text-xs font-semibold text-slate-100 transition hover:border-blue-400/50 hover:bg-[#152438] disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${isAnalyzing ? 'animate-spin' : ''}`} />
+                        <span>Refresh On-Chain Telemetry</span>
+                      </button>
                     </div>
                   </div>
                 )}

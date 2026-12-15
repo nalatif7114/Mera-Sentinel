@@ -1,6 +1,9 @@
-"""Test suite for Mera Sentinel FastAPI Treasury & Bilingual Risk Engine."""
+"""Test suite for Mera Sentinel v1.1 FastAPI Treasury, Bilingual NLP & Gasless Relayer."""
 
 from __future__ import annotations
+
+import copy
+import time
 
 from eth_account import Account
 from eth_account.messages import encode_typed_data
@@ -8,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.risk_engine import analyze_macro_sentiment
-from app.telemetry import parse_eip7702_code
+from app.telemetry import parse_eip7702_code, reset_applied_policy_state
 
 client = TestClient(app)
 SAMPLE_MERCHANT = "0x742d35Cc6634C0532925a3b844Bc454e4438f44e"
@@ -75,6 +78,8 @@ def test_eip7702_bytecode_parser() -> None:
 
 
 def test_analyze_treasury_policy_and_eip712_signature() -> None:
+    reset_applied_policy_state()
+
     res_hawk = client.post(
         "/api/analyze-treasury",
         json={
@@ -101,16 +106,115 @@ def test_analyze_treasury_policy_and_eip712_signature() -> None:
     assert dove_json["action"] == "RAISE_OPEX_CAP"
     assert dove_json["recommendedOpexCapIDR"] > dove_json["currentOpexCapIDR"]
 
-    # Validate EIP-712 cryptographic signing & recovery
-    signable = encode_typed_data(full_message=hawk_json["eip712TypedData"])
-    signer = Account.create()
-    signed = signer.sign_message(signable)
-    recovered = Account.recover_message(signable, signature=signed.signature)
-    assert recovered == signer.address
-
     # Invalid address check
     res_invalid = client.post("/api/analyze-treasury", json={"merchantAddress": "0x123"})
     assert res_invalid.status_code == 400
+
+
+def test_execute_policy_gasless_state_transition_and_replay_protection() -> None:
+    reset_applied_policy_state()
+
+    # 1) Fetch initial treasury analysis (nonce 0)
+    res_init = client.post(
+        "/api/analyze-treasury",
+        json={
+            "merchantAddress": SAMPLE_MERCHANT,
+            "macroHeadline": "BI-Rate naik di tengah tekanan inflasi dan pelemahan rupiah",
+        },
+    )
+    assert res_init.status_code == 200
+    init_data = res_init.json()
+    typed_data = init_data["eip712TypedData"]
+    initial_cap = init_data["currentOpexCapIDR"]
+    target_cap = init_data["recommendedOpexCapIDR"]
+    assert typed_data["message"]["nonce"] == 0
+    assert target_cap != initial_cap
+
+    # Sign typed_data with a valid ECDSA signer
+    signer = Account.create()
+    signable = encode_typed_data(full_message=typed_data)
+    signed = signer.sign_message(signable)
+    sig_hex = "0x" + signed.signature.hex().removeprefix("0x")
+
+    # 2) Reject forged / mismatched signature with HTTP 400
+    attacker = Account.create()
+    forged_signed = attacker.sign_message(signable)
+    forged_sig_hex = "0x" + forged_signed.signature.hex().removeprefix("0x")
+
+    res_forged = client.post(
+        "/api/execute-policy",
+        json={
+            "merchantAddress": SAMPLE_MERCHANT,
+            "signerAddress": signer.address,  # claims to be signer, signed by attacker
+            "signature": forged_sig_hex,
+            "eip712TypedData": typed_data,
+        },
+    )
+    assert res_forged.status_code == 400, res_forged.text
+
+    # 3) Reject expired deadline with HTTP 400
+    expired_typed_data = copy.deepcopy(typed_data)
+    expired_typed_data["message"]["deadline"] = int(time.time()) - 60
+    expired_signed = signer.sign_message(encode_typed_data(full_message=expired_typed_data))
+    res_expired = client.post(
+        "/api/execute-policy",
+        json={
+            "merchantAddress": SAMPLE_MERCHANT,
+            "signerAddress": signer.address,
+            "signature": "0x" + expired_signed.signature.hex().removeprefix("0x"),
+            "eip712TypedData": expired_typed_data,
+        },
+    )
+    assert res_expired.status_code == 400, res_expired.text
+
+    # 4) Execute valid signed policy -> HTTP 200
+    res_exec = client.post(
+        "/api/execute-policy",
+        json={
+            "merchantAddress": SAMPLE_MERCHANT,
+            "signerAddress": signer.address,
+            "signature": sig_hex,
+            "eip712TypedData": typed_data,
+        },
+    )
+    assert res_exec.status_code == 200, res_exec.text
+    exec_json = res_exec.json()
+    assert exec_json["status"] == "executed"
+    assert exec_json["executionMode"] in {"onchain_live", "relayer_simulated"}
+    assert exec_json["gasSponsored"] is True
+    assert exec_json["appliedOpexCapIDR"] == target_cap
+    assert exec_json["nextNonce"] == 1
+    assert exec_json["txHash"].startswith("0x") and len(exec_json["txHash"]) == 66
+    assert exec_json["explorerUrl"] == f"https://sepolia.basescan.org/tx/{exec_json['txHash']}"
+
+    # 5) Re-query /api/analyze-treasury -> verify currentOpexCapIDR & nonce updated
+    res_after = client.post(
+        "/api/analyze-treasury",
+        json={
+            "merchantAddress": SAMPLE_MERCHANT,
+            "macroHeadline": "Regional MSME QRIS transaction volume remains stable with low FX fluctuation",
+        },
+    )
+    assert res_after.status_code == 200
+    after_data = res_after.json()
+    assert after_data["currentOpexCapIDR"] == target_cap
+    assert after_data["telemetry"]["vaults"]["currentOpexCapIDR"] == target_cap
+    assert after_data["telemetry"]["vaults"]["policyNonce"] == 1
+    assert after_data["eip712TypedData"]["message"]["nonce"] == 1
+
+    # 6) Replay old nonce (0) with valid signature -> rejected with HTTP 409
+    res_replay = client.post(
+        "/api/execute-policy",
+        json={
+            "merchantAddress": SAMPLE_MERCHANT,
+            "signerAddress": signer.address,
+            "signature": sig_hex,
+            "eip712TypedData": typed_data,
+        },
+    )
+    assert res_replay.status_code == 409, res_replay.text
+
+    reset_applied_policy_state()
 
 
 if __name__ == "__main__":
@@ -119,4 +223,5 @@ if __name__ == "__main__":
     test_dashboard_english_presets()
     test_eip7702_bytecode_parser()
     test_analyze_treasury_policy_and_eip712_signature()
-    print("ALL_ENGINE_TESTS_PASSED (5/5)")
+    test_execute_policy_gasless_state_transition_and_replay_protection()
+    print("ALL_ENGINE_TESTS_PASSED (6/6)")

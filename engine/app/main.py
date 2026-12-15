@@ -9,6 +9,13 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from app.relayer import (
+    ExecutePolicyRequest,
+    ExecutePolicyResponse,
+    PolicyNonceConflictError,
+    PolicyValidationError,
+    execute_gasless_policy,
+)
 from app.risk_engine import (
     Eip712TypedData,
     MacroSentimentResult,
@@ -26,8 +33,8 @@ from app.telemetry import (
 
 app = FastAPI(
     title="Mera Sentinel Engine",
-    description="AI-assisted EIP-7702 UMKM Treasury Risk & Policy Engine on Base Sepolia",
-    version="0.1.0",
+    description="AI-assisted EIP-7702 UMKM Treasury Risk & Gasless Policy Relayer on Base Sepolia",
+    version="1.1.0",
 )
 
 app.add_middleware(
@@ -113,3 +120,14 @@ def analyze_treasury(payload: AnalyzeTreasuryRequest) -> AnalyzeTreasuryResponse
         metrics=recommendation.metrics,
         telemetry=telemetry,
     )
+
+
+@app.post("/api/execute-policy", response_model=ExecutePolicyResponse)
+def execute_policy(payload: ExecutePolicyRequest) -> ExecutePolicyResponse:
+    """Verify signed EIP-712 policy payload and execute gasless update via Base Sepolia relayer."""
+    try:
+        return execute_gasless_policy(payload)
+    except PolicyValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PolicyNonceConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
